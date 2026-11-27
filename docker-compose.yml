@@ -1,0 +1,393 @@
+# SYNTHETIC LAB ENVIRONMENT - Three-Tier Stack with Grafana OSS & Prometheus
+# All credentials and datasets are strictly synthetic for local testing only.
+name: synthetic-3tier-monitoring
+
+services:
+  # ---------------------------------------------------------------------------
+  # TIER 1: Synthetic React Frontend (Served via Nginx)
+  # ---------------------------------------------------------------------------
+  synthetic-react-frontend:
+    image: nginx:1.27-alpine
+    container_name: synthetic-react-frontend
+    ports:
+      - "3000:80"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cat << 'EOF' > /usr/share/nginx/html/index.html
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <title>Synthetic Three-Tier App (React Tier)</title>
+          <style>
+            body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+            button { padding: 0.6rem 1rem; margin-right: 0.5rem; cursor: pointer; border-radius: 6px; border: none; font-weight: 600; }
+            .btn-ok { background: #22c55e; color: #052e16; }
+            .btn-err { background: #ef4444; color: #fff; }
+            pre { background: #1e293b; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+          </style>
+        </head>
+        <body>
+          <h1>Synthetic Three-Tier Web Application</h1>
+          <p><strong>Environment:</strong> SYNTHETIC_LOCAL_LAB (React SPA -> Node.js API -> PostgreSQL)</p>
+          <div>
+            <button class="btn-ok" onclick="hitApi('/api/items')">Fetch Synthetic Items (200)</button>
+            <button class="btn-err" onclick="hitApi('/api/simulate-500?count=1')">Inject Single HTTP 500</button>
+            <button class="btn-err" onclick="hitApi('/api/simulate-500?count=8')">Inject Burst (8x HTTP 500)</button>
+          </div>
+          <h3>API Response Log</h3>
+          <pre id="output">Click a button to generate synthetic traffic...</pre>
+          <script type="text/babel">
+            function AppStatus() { return null; }
+          </script>
+          <script>
+            async function hitApi(path) {
+              const out = document.getElementById('output');
+              try {
+                const res = await fetch('http://localhost:4000' + path);
+                const text = await res.text();
+                out.textContent = '[' + new Date().toISOString() + '] HTTP ' + res.status + '\n' + text;
+              } catch (err) {
+                out.textContent = '[' + new Date().toISOString() + '] NETWORK ERROR: ' + err.message;
+              }
+            }
+          </script>
+        </body>
+        </html>
+        EOF
+        exec nginx -g "daemon off;"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # TIER 2: Synthetic Node.js API (Exposes /metrics & /api/simulate-500)
+  # ---------------------------------------------------------------------------
+  synthetic-node-api:
+    image: node:20-alpine
+    container_name: synthetic-node-api
+    working_dir: /app
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      PGHOST: "synthetic-postgres"
+      PGPORT: "5432"
+      PGDATABASE: "synthetic_app_db"
+      PGUSER: "synthetic_user"
+      PGPASSWORD: "synthetic_local_password_only"
+      SYNTHETIC_FAULT_RATE: "0.0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cat << 'EOF' > /app/package.json
+        {
+          "name": "synthetic-node-api",
+          "version": "1.0.0",
+          "dependencies": {
+            "express": "^4.19.2",
+            "pg": "^8.12.0",
+            "prom-client": "^15.1.3"
+          }
+        }
+        EOF
+        cat << 'EOF' > /app/server.js
+        const express = require('express');
+        const { Pool } = require('pg');
+        const client = require('prom-client');
+
+        const app = express();
+        app.use((req, res, next) => {
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          next();
+        });
+
+        // Prometheus Default + Custom Metrics
+        const register = new client.Registry();
+        client.collectDefaultMetrics({ register, prefix: 'synthetic_node_' });
+
+        const httpRequestsTotal = new client.Counter({
+          name: 'http_requests_total',
+          help: 'Synthetic total HTTP requests counter',
+          labelNames: ['method', 'route', 'status'],
+          registers: [register]
+        });
+
+        const httpRequestDuration = new client.Histogram({
+          name: 'http_request_duration_seconds',
+          help: 'Synthetic HTTP request duration in seconds',
+          labelNames: ['method', 'route', 'status'],
+          buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5],
+          registers: [register]
+        });
+
+        // PostgreSQL Synthetic Pool (keeps 10 idle connections to test connection alerts)
+        const pool = new Pool({ max: 20, min: 10, idleTimeoutMillis: 300000 });
+        let forcedErrorRemaining = 0;
+        let artificialDelayMs = 0;
+
+        // Request instrumentation middleware
+        app.use((req, res, next) => {
+          if (req.path === '/metrics') return next();
+          const end = httpRequestDuration.startTimer();
+          res.on('finish', () => {
+            const route = req.route ? req.route.path : req.path;
+            const labels = { method: req.method, route, status: String(res.statusCode) };
+            httpRequestsTotal.inc(labels);
+            end(labels);
+          });
+          next();
+        });
+
+        app.get('/health', (req, res) => {
+          res.json({ status: 'ok', environment: 'SYNTHETIC_LOCAL_LAB' });
+        });
+
+        app.get('/api/items', async (req, res) => {
+          if (artificialDelayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, artificialDelayMs));
+          }
+          if (forcedErrorRemaining > 0 || Math.random() < parseFloat(process.env.SYNTHETIC_FAULT_RATE || '0')) {
+            if (forcedErrorRemaining > 0) forcedErrorRemaining--;
+            return res.status(500).json({ error: 'SYNTHETIC_INJECTED_500', remaining: forcedErrorRemaining });
+          }
+          try {
+            const result = await pool.query('SELECT NOW() AS synthetic_db_time, count(*) AS total_rows FROM synthetic_items');
+            res.json({
+              source: 'SYNTHETIC_DATA',
+              db_time: result.rows[0].synthetic_db_time,
+              items_count: Number(result.rows[0].total_rows)
+            });
+          } catch (err) {
+            res.status(500).json({ error: 'SYNTHETIC_DB_QUERY_FAILED', detail: err.message });
+          }
+        });
+
+        // Controlled HTTP 500 injection endpoint for local alert testing
+        app.get('/api/simulate-500', (req, res) => {
+          const count = Math.min(Math.max(parseInt(req.query.count || '1', 10), 1), 100);
+          // Emit `count` synthetic 500 responses directly into the metric and return 500
+          for (let i = 1; i < count; i++) {
+            httpRequestsTotal.inc({ method: 'GET', route: '/api/simulate-500', status: '500' });
+          }
+          res.status(500).json({
+            injected: true,
+            synthetic_500_count_emitted: count,
+            note: 'SYNTHETIC_TEST_FAULT_INJECTION'
+          });
+        });
+
+        // Controlled latency injection endpoints for local alert testing
+        app.get('/api/latency-on', (req, res) => {
+          artificialDelayMs = 800;
+          res.json({ latency_fault: 'ON', delay_ms: artificialDelayMs });
+        });
+
+        app.get('/api/latency-off', (req, res) => {
+          artificialDelayMs = 0;
+          res.json({ latency_fault: 'OFF' });
+        });
+
+        app.get('/metrics', async (req, res) => {
+          res.set('Content-Type', register.contentType);
+          res.end(await register.metrics());
+        });
+
+        // Background synthetic traffic generator so charts populate automatically
+        setInterval(() => {
+          fetch('http://127.0.0.1:4000/api/items').catch(() => {});
+        }, 3000);
+
+        // Graceful shutdown handler for safe container stop/restart outage testing
+        const server = app.listen(4000, () => {
+          console.log('SYNTHETIC Node.js API listening on port 4000');
+        });
+
+        process.on('SIGTERM', () => {
+          console.log('SIGTERM received: closing HTTP server and DB pool cleanly...');
+          server.close(() => {
+            pool.end(() => process.exit(0));
+          });
+        });
+        EOF
+        npm install --silent && node /app/server.js
+    stop_grace_period: 5s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    depends_on:
+      synthetic-postgres:
+        condition: service_healthy
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # TIER 3: Synthetic PostgreSQL Database
+  # ---------------------------------------------------------------------------
+  synthetic-postgres:
+    image: postgres:16-alpine
+    container_name: synthetic-postgres
+    environment:
+      POSTGRES_DB: "synthetic_app_db"
+      POSTGRES_USER: "synthetic_user"
+      POSTGRES_PASSWORD: "synthetic_local_password_only"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /docker-entrypoint-initdb.d
+        cat << 'EOF' > /docker-entrypoint-initdb.d/init.sql
+        CREATE TABLE IF NOT EXISTS synthetic_items (
+          id SERIAL PRIMARY KEY,
+          label TEXT NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        INSERT INTO synthetic_items (label)
+        SELECT 'SYNTHETIC_RECORD_' || g FROM generate_series(1, 50) AS g;
+        EOF
+        exec docker-entrypoint.sh postgres -c max_connections=25
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U synthetic_user -d synthetic_app_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # EXPORTER 1: PostgreSQL Exporter
+  # ---------------------------------------------------------------------------
+  synthetic-postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: synthetic-postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://synthetic_user:synthetic_local_password_only@synthetic-postgres:5432/synthetic_app_db?sslmode=disable"
+    depends_on:
+      synthetic-postgres:
+        condition: service_healthy
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # EXPORTER 2: cAdvisor (Container CPU, Memory, OOM & Restart Metrics)
+  # ---------------------------------------------------------------------------
+  synthetic-cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: synthetic-cadvisor
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # OBSERVABILITY: Prometheus
+  # ---------------------------------------------------------------------------
+  synthetic-prometheus:
+    image: prom/prometheus:v2.53.1
+    container_name: synthetic-prometheus
+    ports:
+      - "9090:9090"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cat << 'EOF' > /etc/prometheus/prometheus.yml
+        global:
+          scrape_interval: 5s
+          evaluation_interval: 5s
+
+        scrape_configs:
+          - job_name: 'synthetic-node-api'
+            static_configs:
+              - targets: ['synthetic-node-api:4000']
+                labels:
+                  environment: 'synthetic-lab'
+
+          - job_name: 'synthetic-postgres-exporter'
+            static_configs:
+              - targets: ['synthetic-postgres-exporter:9187']
+                labels:
+                  environment: 'synthetic-lab'
+
+          - job_name: 'synthetic-cadvisor'
+            static_configs:
+              - targets: ['synthetic-cadvisor:8080']
+                labels:
+                  environment: 'synthetic-lab'
+        EOF
+        exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+    depends_on:
+      - synthetic-node-api
+      - synthetic-postgres-exporter
+      - synthetic-cadvisor
+    networks:
+      - synthetic-net
+
+  # ---------------------------------------------------------------------------
+  # OBSERVABILITY: Grafana OSS (Auto-provisions Datasource, Dashboard & Alerts)
+  # ---------------------------------------------------------------------------
+  synthetic-grafana:
+    image: grafana/grafana-oss:11.1.0
+    container_name: synthetic-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "synthetic_admin"
+      GF_SECURITY_ADMIN_PASSWORD: "synthetic_grafana_password"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+      GF_ALERTING_ENABLED: "false"
+    volumes:
+      - ./grafana-dashboard.json:/var/lib/grafana/dashboards/grafana-dashboard.json:ro
+      - ./grafana-alerts.yaml:/etc/grafana/provisioning/alerting/grafana-alerts.yaml:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /etc/grafana/provisioning/datasources /etc/grafana/provisioning/dashboards
+        cat << 'EOF' > /etc/grafana/provisioning/datasources/prometheus.yaml
+        apiVersion: 1
+        datasources:
+          - name: Prometheus
+            type: prometheus
+            uid: prometheus-ds
+            access: proxy
+            url: http://synthetic-prometheus:9090
+            isDefault: true
+            editable: true
+        EOF
+        cat << 'EOF' > /etc/grafana/provisioning/dashboards/dashboards.yaml
+        apiVersion: 1
+        providers:
+          - name: 'Synthetic-Lab-Dashboards'
+            orgId: 1
+            folder: 'Synthetic-Lab'
+            type: file
+            disableDeletion: false
+            editable: true
+            options:
+              path: /var/lib/grafana/dashboards
+        EOF
+        exec /run.sh
+    depends_on:
+      - synthetic-prometheus
+    networks:
+      - synthetic-net
+
+networks:
+  synthetic-net:
+    driver: bridge

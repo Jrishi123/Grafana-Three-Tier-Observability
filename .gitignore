@@ -1,0 +1,13 @@
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# Logs and local artifacts
+*.log
+*.tmp
+.env
+.env.*
+!.env.example
+
+# Docker local volumes are managed by Compose
